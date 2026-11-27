@@ -139,6 +139,32 @@ export interface UserState {
   availableMinutes: number;
 }
 
+/** 首页 / 对话提交的约 3 秒脑电采集窗（变化判定用，不是单点快照） */
+export type EegWindowSource = "live" | "demo" | "unpaired";
+
+export interface EegWindowSample {
+  /** 相对窗口起点或设备时间的毫秒 */
+  t: number;
+  arousal: number;
+  focus: number;
+  calm: number;
+  /** ThinkGear 0x04 attention */
+  attention?: number | null;
+  /** ThinkGear 0x05 meditation */
+  meditation?: number | null;
+  /** ThinkGear poor-signal；0 好，200 脱落 */
+  signal?: number | null;
+}
+
+export interface EegWindowInput {
+  source: EegWindowSource;
+  durationMs: number;
+  modality?: "eeg" | "gsr";
+  samples: EegWindowSample[];
+  /** 原始波形的压缩提示，不要传整段 raw */
+  rawHint?: { n: number; range: number; std: number };
+}
+
 export interface UserProfile {
   userId: string;
   name: string;

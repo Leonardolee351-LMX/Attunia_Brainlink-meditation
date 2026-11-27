@@ -7,9 +7,15 @@ import { offlineRuleChat } from "@/lib/offline-rule-chat";
 import { isStaticPagesHost } from "@/lib/static-host";
 import NovaTrace from "@/components/NovaTrace";
 import { trpc } from "@/providers/trpc";
-import type { ChatAgentReply, ChatTurn, ComboRecommendation, UserState } from "@contracts/agents";
+import type { ChatAgentReply, ChatTurn, ComboRecommendation, EegWindowInput, LLMConfig, UserState } from "@contracts/agents";
 import { loadBaseline } from "@/lib/baseline";
-import { getLiveSnapshot, isLiveHardware } from "@/lib/live-device";
+import { getLiveSnapshot, isLiveHardware, subscribeLive, subscribeLiveStatus } from "@/lib/live-device";
+import {
+  HOME_CAPTURE_MS,
+  captureLiveWindow,
+  meansFromWindow,
+  snapshotRecentWindow,
+} from "@/lib/eeg-window";
 import { applyServerMemory, loadMemory } from "@/lib/memory";
 import { loadUserName } from "@/lib/user";
 import { CrisisResourceCard, detectCrisis } from "@/components/ComplianceNote";
@@ -56,6 +62,22 @@ interface Msg extends ChatTurn {
   crisis?: boolean;
   /** 回复生成时的三通道快照，展示在 Tuno 名头与正文之间 */
   bio?: ChatBioSnapshot;
+}
+
+function preferMinimax(cfg: LLMConfig | undefined): LLMConfig {
+  if (cfg?.provider === "rule") return { provider: "rule" };
+  if (cfg?.provider && cfg.provider !== "qiji") return cfg;
+  return { provider: "minimax" };
+}
+
+function snapBioFromWindow(window: EegWindowInput, state: UserState): ChatBioSnapshot {
+  const means = meansFromWindow(window);
+  return {
+    arousal: Math.round(means?.arousal ?? state.arousal),
+    focus: Math.round(means?.focus ?? state.focus),
+    calm: Math.round(means?.calm ?? state.calm),
+    live: window.source === "live",
+  };
 }
 
 function snapBioFromState(state: UserState): ChatBioSnapshot {
@@ -288,6 +310,9 @@ export default function ChatPage() {
     return compileHomeGreeting(bio).greeting;
   });
   const chat = trpc.agent.chat.useMutation();
+  const homeBrief = trpc.agent.homeBrief.useMutation();
+  const [briefing, setBriefing] = useState(true);
+  const [captureLabel, setCaptureLabel] = useState("准备采集脑电…");
   const latestReplyRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
   const location = useLocation();
@@ -295,6 +320,144 @@ export default function ChatPage() {
   const userName = loadUserName() || "朋友";
 
   useEffect(() => () => stopGuidance(), []);
+
+  useEffect(() => {
+    return subscribeLive((sample) => {
+      if (!isLiveHardware()) return;
+      setState((prev) => ({
+        ...prev,
+        arousal: Math.round(sample.arousal),
+        focus: Math.round(sample.focus),
+        calm: Math.round(sample.calm),
+      }));
+    });
+  }, []);
+
+
+  /** 进入 Homepage：采集约 3 秒波形，再请 MiniMax 结合评测集生成开屏判断。 */
+  useEffect(() => {
+    let cancelled = false;
+    const run = async () => {
+      setBriefing(true);
+      setMessages([]);
+      const live = isLiveHardware();
+      setCaptureLabel(live ? "正在采集约 3 秒脑电波形…" : "未配对设备，改为非实时说明…");
+      const started = Date.now();
+      const tick = live
+        ? window.setInterval(() => {
+            const sec = Math.min(3, (Date.now() - started) / 1000);
+            setCaptureLabel(`正在采集约 3 秒脑电波形… ${sec.toFixed(1)}s`);
+          }, 200)
+        : 0;
+      try {
+        const cap = await captureLiveWindow(HOME_CAPTURE_MS);
+        if (cancelled) return;
+        const means = meansFromWindow(cap);
+        const nextState =
+          means && cap.source === "live"
+            ? { ...state, arousal: means.arousal, focus: means.focus, calm: means.calm }
+            : state;
+        if (means && cap.source === "live") setState(nextState);
+        setCaptureLabel("对照评测集，生成判断与训练计划…");
+        const reply = await homeBrief.mutateAsync({
+          window: cap,
+          state: nextState,
+          llm: preferMinimax(llmConfig),
+          memory: loadMemory(),
+        });
+        if (cancelled) return;
+        applyServerMemory(reply.memory);
+        setMessages([
+          {
+            role: "assistant",
+            content: reply.reply,
+            payload: reply,
+            bio: snapBioFromWindow(cap, nextState),
+          },
+        ]);
+      } catch (err) {
+        if (cancelled) return;
+        const message = err instanceof Error ? err.message : String(err);
+        setMessages([
+          {
+            role: "assistant",
+            content: `这一轮状态判断没有完成：${message}。可以稍后再试，或先配对设备后刷新。`,
+            error: true,
+            bio: snapBioFromState(state),
+          },
+        ]);
+      } finally {
+        if (tick) window.clearInterval(tick);
+        if (!cancelled) setBriefing(false);
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+    // 只在进入本页时采集一次，不跟脑电实时反复请求 MiniMax
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.key]);
+
+  // 刷新后默认未配对；若用户随后在左侧点「配对」，再采一次 3 秒并重新生成判断。
+  const pairedOnce = useRef(false);
+  const briefingRef = useRef(briefing);
+  briefingRef.current = briefing;
+  useEffect(() => {
+    return subscribeLiveStatus(() => {
+      if (!isLiveHardware() || pairedOnce.current || briefingRef.current || homeBrief.isPending) return;
+      pairedOnce.current = true;
+      const started = Date.now();
+      setBriefing(true);
+      setCaptureLabel("正在采集约 3 秒脑电波形…");
+      const tick = window.setInterval(() => {
+        const sec = Math.min(3, (Date.now() - started) / 1000);
+        setCaptureLabel(`正在采集约 3 秒脑电波形… ${sec.toFixed(1)}s`);
+      }, 200);
+      void (async () => {
+        try {
+          const cap = await captureLiveWindow(HOME_CAPTURE_MS);
+          const means = meansFromWindow(cap);
+          const nextState =
+            means && cap.source === "live"
+              ? { ...state, arousal: means.arousal, focus: means.focus, calm: means.calm }
+              : state;
+          if (means && cap.source === "live") setState(nextState);
+          setCaptureLabel("对照评测集，生成判断与训练计划…");
+          const reply = await homeBrief.mutateAsync({
+            window: cap,
+            state: nextState,
+            llm: preferMinimax(llmConfig),
+            memory: loadMemory(),
+          });
+          applyServerMemory(reply.memory);
+          setMessages([
+            {
+              role: "assistant",
+              content: reply.reply,
+              payload: reply,
+              bio: snapBioFromWindow(cap, nextState),
+            },
+          ]);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          setMessages((m) => [
+            ...m,
+            {
+              role: "assistant",
+              content: `配对后的状态判断没有完成：${message}。可以稍后再试。`,
+              error: true,
+              bio: snapBioFromState(state),
+            },
+          ]);
+        } finally {
+          window.clearInterval(tick);
+          setBriefing(false);
+        }
+      })();
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /** 每次重新进入 Homepage：按当下情绪重编开屏语；第一次用默认问句 */
   useEffect(() => {
@@ -320,7 +483,14 @@ export default function ChatPage() {
   const send = (text: string) => {
     const msg = text.trim();
     if (!msg || chat.isPending) return;
-    const bioSnap = snapBioFromState(state);
+    const cap = isLiveHardware() ? snapshotRecentWindow(HOME_CAPTURE_MS) : snapshotRecentWindow(0);
+    const means = meansFromWindow(cap);
+    const sendState =
+      means && cap.source === "live"
+        ? { ...state, arousal: means.arousal, focus: means.focus, calm: means.calm }
+        : state;
+    if (means && cap.source === "live") setState(sendState);
+    const bioSnap = snapBioFromWindow(cap, sendState);
     setMessages((m) => [...m, { role: "user", content: msg }]);
     setInput("");
     if (detectCrisis(msg)) {
@@ -331,7 +501,7 @@ export default function ChatPage() {
     const history = messages.map(({ role, content }) => ({ role, content }));
     // Pages 静态：直接规则引擎，避免 mutate 挂起导致无法点「进入训练」
     if (isStaticPagesHost()) {
-      const reply = offlineRuleChat(msg, history, state);
+      const reply = offlineRuleChat(msg, history, sendState);
       window.setTimeout(() => {
         setMessages((m) => [
           ...m,
@@ -342,7 +512,7 @@ export default function ChatPage() {
       return;
     }
     chat.mutate(
-      { message: msg, history, state, llm: llmConfig, memory: loadMemory() },
+      { message: msg, history, state: sendState, llm: preferMinimax(llmConfig), memory: loadMemory(), window: cap },
       {
         onSuccess: (reply) => {
           applyServerMemory(reply.memory);
@@ -358,7 +528,7 @@ export default function ChatPage() {
             isStaticPagesHost() ||
             /fetch|network|404|failed|trpc|load failed/i.test(String(err?.message ?? err));
           if (offline) {
-            const reply = offlineRuleChat(msg, history, state);
+            const reply = offlineRuleChat(msg, history, sendState);
             setMessages((m) => [
               ...m,
               { role: "assistant", content: reply.reply, payload: reply, bio: bioSnap },
@@ -404,7 +574,7 @@ export default function ChatPage() {
     });
   };
 
-  const hasStarted = messages.some((m) => m.role === "user");
+  const hasStarted = briefing || messages.length > 0;
   const lastAssistantIdx = (() => {
     for (let i = messages.length - 1; i >= 0; i--) {
       if (messages[i].role === "assistant") return i;
@@ -468,7 +638,7 @@ export default function ChatPage() {
               value={input}
               onChange={setInput}
               onSend={() => send(input)}
-              pending={chat.isPending}
+              pending={chat.isPending || briefing}
             />
           </div>
         </div>
@@ -593,8 +763,12 @@ export default function ChatPage() {
             );
           })}
 
-          {chat.isPending && (
-            <AgentThinkingRail title="Tuno 正在想" className="mt-1" />
+          {(chat.isPending || briefing) && (
+            <AgentThinkingRail
+              title={briefing ? "Tuno 正在读你的状态" : "Tuno 正在想"}
+              liveLabel={briefing ? captureLabel : undefined}
+              className="mt-1"
+            />
           )}
         </div>
 
@@ -603,7 +777,7 @@ export default function ChatPage() {
             value={input}
             onChange={setInput}
             onSend={() => send(input)}
-            pending={chat.isPending}
+            pending={chat.isPending || briefing}
           />
         </div>
       </div>

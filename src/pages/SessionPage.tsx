@@ -548,8 +548,16 @@ export default function SessionPage() {
               showLiveBio ? "text-white/90" : "text-white/28"
             }`}
             aria-pressed={showLiveBio}
-            aria-label={showLiveBio ? "隐藏脑电读数" : "显示脑电读数"}
-            title={showLiveBio ? "隐藏脑电读数" : "显示脑电读数"}
+            aria-label={showLiveBio ? "隐藏生理读数" : "显示生理读数"}
+            title={
+              getLiveSnapshot().last?.modality === "gsr"
+                ? showLiveBio
+                  ? "隐藏皮电读数"
+                  : "显示皮电读数"
+                : showLiveBio
+                  ? "隐藏脑电读数"
+                  : "显示脑电读数"
+            }
           >
             <IconWave className="h-[18px] w-[18px]" />
           </button>
@@ -572,11 +580,17 @@ export default function SessionPage() {
         <div className="relative z-10 mx-5 mt-3 rounded-[18px] bg-white/[0.07] px-2 py-2.5 ring-1 ring-white/10">
           <div className="flex items-center justify-around">
             {(
-              [
-                ["唤醒", Math.round(bioHud.arousal)],
-                ["专注", Math.round(bioHud.focus)],
-                ["平静", Math.round(bioHud.calm)],
-              ] as const
+              getLiveSnapshot().last?.modality === "gsr"
+                ? ([
+                    ["唤醒·皮电", Math.round(bioHud.arousal)],
+                    ["ADC", getLiveSnapshot().last?.gsr?.value ?? "—"],
+                    ["平静·皮电", Math.round(bioHud.calm)],
+                  ] as const)
+                : ([
+                    ["唤醒", Math.round(bioHud.arousal)],
+                    ["专注", Math.round(bioHud.focus)],
+                    ["平静", Math.round(bioHud.calm)],
+                  ] as const)
             ).map(([label, v]) => (
               <div key={label} className="min-w-[4.5rem] text-center">
                 <div className="font-display text-[15px] font-bold tabular-nums text-white/90">{v}</div>
@@ -585,7 +599,11 @@ export default function SessionPage() {
             ))}
           </div>
           <p className="mt-1.5 text-center text-[9px] tracking-wide text-white/25">
-            {liveHw ? "NeuroBand · 真机采集" : "模拟信号 · 光场仍随读数起伏"}
+            {liveHw
+              ? getLiveSnapshot().last?.modality === "gsr"
+                ? "Grove GSR · 皮电采集（非脑电 attention / meditation）"
+                : "NeuroBand · 真机采集"
+              : "模拟信号 · 光场仍随读数起伏"}
           </p>
         </div>
       )}

@@ -36,4 +36,23 @@ describe("ThinkGearParser", () => {
     expect(samples).toHaveLength(1);
     expect(samples[0].attention).toBe(10);
   });
+
+  it("maps official 0x20 ASIC packet c[32] to attention and c[34] to meditation", () => {
+    // AA AA 20 | 02 sig | 83 18 + 24 power bytes | 04 attention | 05 meditation | chk
+    const power = Array.from({ length: 24 }, () => 0);
+    const payload = [0x02, 0, 0x83, 0x18, ...power, 0x04, 72, 0x05, 41];
+    expect(payload).toHaveLength(32);
+    const raw = packet(payload);
+    // Official TGAM.py indices on the full on-wire packet:
+    expect(raw[2]).toBe(0x20);
+    expect(raw[31]).toBe(0x04);
+    expect(raw[32]).toBe(72); // attention / concentration
+    expect(raw[33]).toBe(0x05);
+    expect(raw[34]).toBe(41); // meditation
+    const samples = new ThinkGearParser().push(raw);
+    expect(samples).toHaveLength(1);
+    expect(samples[0].signal).toBe(0);
+    expect(samples[0].attention).toBe(72);
+    expect(samples[0].meditation).toBe(41);
+  });
 });

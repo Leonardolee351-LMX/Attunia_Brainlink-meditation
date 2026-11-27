@@ -124,6 +124,26 @@ export interface LLMProvider {
   arbitrate(input: ArbitrateInput): Promise<Pick<FinalDecision, "reasoning"> | null>;
   /** 赛后复盘个人化解读；rule 返回 null，走模板 */
   composeSessionDebrief?(stats: SessionDebriefStats): Promise<DebriefComposeResult | null>;
+  /** 首页：根据 3 秒波形变化 + 评测集写判定 / 反馈 / 目标 / 训练计划 */
+  composeHomeBrief?(input: ComposeHomeBriefInput): Promise<string>;
+}
+
+/** 首页开屏 MiniMax 生成所用的上下文 */
+export interface ComposeHomeBriefInput {
+  windowText: string;
+  live: boolean;
+  confident: boolean;
+  stateName?: string;
+  stateDepiction?: string;
+  stateNeed?: string;
+  evalRubric: string;
+  evalExemplars: string;
+  memory?: string;
+  preferences?: string;
+  goalLabel: string | null;
+  topPlanNames: string[];
+  topPlanWhy: string[];
+  unpairedHint?: string;
 }
 
 // ───────────────────────────── 规则实现(默认,离线可跑) ─────────────────────────────
@@ -199,6 +219,27 @@ export class RuleBasedProvider implements LLMProvider {
 
   async composeSessionDebrief(): Promise<null> {
     return null;
+  }
+
+  async composeHomeBrief(input: ComposeHomeBriefInput): Promise<string> {
+    if (input.unpairedHint) return input.unpairedHint;
+    if (!input.live) {
+      return "我还没有采到你这一刻的脑电。先在左侧点「配对」，让我采集约 3 秒波形，再根据评测集判断状态并推送训练。";
+    }
+    if (!input.confident) {
+      const why = input.stateDepiction || "刚才这几秒的信号还不稳";
+      return `我先不急着下判断。${why}。把设备戴稳一点，我再根据波形变化给你反馈和训练计划。`;
+    }
+    const first = input.topPlanNames[0];
+    const why = input.topPlanWhy[0] ? `${input.topPlanWhy[0]}。` : "";
+    const stateLine = input.stateName
+      ? `这一刻更像「${input.stateName}」——${input.stateDepiction || ""}。`
+      : "";
+    const need = input.stateNeed ? `${input.stateNeed}。` : "";
+    const mem = input.memory ? `我也记得你：${input.memory}。` : "";
+    const goal = input.goalLabel ? `接下来可以把目标放在「${input.goalLabel}」。` : "";
+    const plan = first ? `我想请你试试「${first}」——${why}` : "";
+    return `${stateLine}${need}${mem}${goal}${plan}慢慢来，不着急。`.replace(/\s+/g, " ").trim();
   }
 }
 
@@ -338,6 +379,45 @@ export class OpenAICompatibleProvider implements LLMProvider {
       return this.fallback.composeReply(input);
     }
   }
+
+  async composeHomeBrief(input: ComposeHomeBriefInput): Promise<string> {
+    try {
+      const raw = await this.chat(
+        `你是 Tuno，一位温和的大脑状态引导者。你要根据「约 3 秒脑电窗口的波形变化」和「项目评测集」来写首页判断，不是根据单点数字，更不是套模板。` +
+          `请输出四层意思，写成一段连贯中文（不要列表、不要标题）：` +
+          `（1）用户当前状态的判定；（2）针对波形变化的反馈；（3）一条适配的改进目标；（4）轻轻引出给定的训练计划（必须用给你的计划名，不许另起名字）。` +
+          `若 live=false 或 confident=false，必须诚实说明没有采到可靠直播脑电/信号不稳，不要编造自信状态，也不要强推训练。` +
+          `可以有一点画面感，但每句都要落在窗口摘要或评测集标签上。` +
+          `禁止感叹号、教练口吻、疗效承诺；禁止出现具体数字指标、百分比、分数；禁止交感神经等术语，翻译成身体感受。` +
+          `评测集材料是内部对照，不要点名「评测集」「标签 key」「0x04」这些词。` +
+          `180～280 字。只输出 JSON:{"reply":"..."}`,
+        JSON.stringify({
+          窗口摘要: input.windowText,
+          直播: input.live,
+          可自信判定: input.confident,
+          未配对提示: input.unpairedHint ?? null,
+          状态评测: input.stateName
+            ? { 名字: input.stateName, 白描: input.stateDepiction, 此刻需要: input.stateNeed }
+            : null,
+          评测集对照: input.evalRubric,
+          相近样例: input.evalExemplars,
+          用户记忆: input.memory ?? null,
+          训练偏好: input.preferences ?? null,
+          改进目标: input.goalLabel,
+          推荐计划: input.topPlanNames,
+          推荐理由: input.topPlanWhy,
+        }),
+      );
+      const p = this.parseJson<{ reply?: string }>(raw);
+      if (typeof p.reply === "string" && p.reply.trim()) return p.reply.trim();
+      throw new Error("bad shape");
+    } catch (e) {
+      console.warn(`[llm] ${this.name} call failed:`, e instanceof Error ? e.message : e);
+      this.lastFallback = "composeHomeBrief";
+      return this.fallback.composeHomeBrief(input);
+    }
+  }
+
 
   async composeSessionDebrief(stats: SessionDebriefStats): Promise<DebriefComposeResult | null> {
     try {
@@ -555,7 +635,7 @@ export const PROVIDER_DEFAULTS: Record<
   qiji: { baseUrl: "https://api.openai-next.com/v1", model: "gpt-5.6-sol", temperature: 0.3 },
   kimi: { baseUrl: "https://api.moonshot.cn/v1", model: "kimi-k3", temperature: 1 },
   qwen: { baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
-  minimax: { baseUrl: "https://api.minimaxi.com/v1", model: "MiniMax-M2" },
+  minimax: { baseUrl: "https://api.minimaxi.com/v1", model: "MiniMax-M2.5" },
 };
 
 function registryDefaults(id: "qiji" | "kimi" | "qwen" | "minimax") {

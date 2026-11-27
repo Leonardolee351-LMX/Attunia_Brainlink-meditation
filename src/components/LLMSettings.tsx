@@ -27,7 +27,7 @@ const DEFAULTS: Record<
   },
   minimax: {
     baseUrl: "https://api.minimaxi.com/v1",
-    model: "MiniMax-M2",
+    model: "MiniMax-M2.5",
     hint: "需自备 MiniMax Key",
   },
   qwen: {

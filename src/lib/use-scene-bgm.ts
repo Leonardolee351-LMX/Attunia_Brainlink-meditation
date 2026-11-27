@@ -12,7 +12,31 @@ function smoothstep(t: number) {
   return x * x * (3 - 2 * x);
 }
 
-/** 场景声景：循环、场景切换交叉淡入淡出、可随引导语闪避。 */
+type Prestarted = { sceneId: WorkSceneId; el: HTMLAudioElement };
+let prestarted: Prestarted | null = null;
+
+/**
+ * 在点击/触摸的同一拍调用，让浏览器允许播放背景音。
+ * 校准页一进页就自动开始，没有二次点击，所以要从「下一步：状态校准」先解锁并起播第一段。
+ */
+export function unlockSceneBgm(sceneId: WorkSceneId = "post-meet") {
+  if (prestarted?.sceneId === sceneId && !prestarted.el.paused) return;
+  if (prestarted && prestarted.sceneId !== sceneId) {
+    prestarted.el.pause();
+    prestarted.el.removeAttribute("src");
+    prestarted.el.load();
+    prestarted = null;
+  }
+  const el = prestarted?.el ?? new Audio();
+  el.loop = true;
+  el.preload = "auto";
+  if (prestarted?.sceneId !== sceneId) el.src = sceneBgmSrc(sceneId);
+  el.volume = BASE_VOL;
+  void el.play().catch(() => {});
+  prestarted = { sceneId, el };
+}
+
+/** 场景声景：循环、场景切换交叉淡入淡出、可随引导语闪避。被自动播放策略拦住时，会等下一次点击再起播。 */
 export function useSceneBgm(sceneId: WorkSceneId, playing: boolean) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const duckRef = useRef(false);
@@ -21,6 +45,7 @@ export function useSceneBgm(sceneId: WorkSceneId, playing: boolean) {
   const epochRef = useRef(0);
   /** 每个 audio 各自的 raf，支持交叉淡入淡出并行 */
   const rafByEl = useRef(new WeakMap<HTMLAudioElement, number>());
+  const gestureOffRef = useRef<(() => void) | null>(null);
 
   playingRef.current = playing;
 
@@ -36,6 +61,11 @@ export function useSceneBgm(sceneId: WorkSceneId, playing: boolean) {
 
   const bumpEpoch = () => {
     epochRef.current += 1;
+  };
+
+  const clearGesture = () => {
+    gestureOffRef.current?.();
+    gestureOffRef.current = null;
   };
 
   const fadeTo = (
@@ -83,26 +113,55 @@ export function useSceneBgm(sceneId: WorkSceneId, playing: boolean) {
     el.load();
   };
 
-  // 场景切换：旧轨淡出 + 新轨淡入（可并行）
+  const playWhenAllowed = (el: HTMLAudioElement) => {
+    clearGesture();
+    const attempt = () => {
+      if (!playingRef.current || audioRef.current !== el) return;
+      void el
+        .play()
+        .then(() => {
+          clearGesture();
+          fadeTo(el, settleVol(), FADE_MS);
+        })
+        .catch(() => {
+          if (gestureOffRef.current) return;
+          const evts = ["pointerdown", "keydown", "touchstart"] as const;
+          const onGesture = () => attempt();
+          evts.forEach((e) => window.addEventListener(e, onGesture, { capture: true }));
+          gestureOffRef.current = () => {
+            evts.forEach((e) => window.removeEventListener(e, onGesture, true));
+          };
+        });
+    };
+    attempt();
+  };
+
+  // 场景切换：优先接管已在点击里起播的轨；否则旧轨淡出 + 新轨淡入
   useEffect(() => {
     const prev = audioRef.current;
-    const el = new Audio(sceneBgmSrc(sceneId));
-    el.loop = true;
-    el.preload = "auto";
-    el.volume = 0;
+    let el: HTMLAudioElement;
+    if (prestarted && prestarted.sceneId === sceneId) {
+      el = prestarted.el;
+      prestarted = null;
+    } else {
+      el = new Audio(sceneBgmSrc(sceneId));
+      el.loop = true;
+      el.preload = "auto";
+      el.volume = 0;
+    }
     audioRef.current = el;
 
-    if (prev) {
+    if (prev && prev !== el) {
       fadeTo(prev, 0, FADE_MS, () => dispose(prev));
     }
 
     if (playingRef.current) {
-      void el.play().catch(() => {});
-      fadeTo(el, settleVol(), FADE_MS);
+      if (el.paused) playWhenAllowed(el);
+      else fadeTo(el, settleVol(), FADE_MS);
     }
 
     return () => {
-      // 换场景时不 bumpEpoch，让 prev 的淡出继续；组件卸载由下面 effect 清理
+      clearGesture();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sceneId]);
@@ -112,9 +171,10 @@ export function useSceneBgm(sceneId: WorkSceneId, playing: boolean) {
     const el = audioRef.current;
     if (!el) return;
     if (playing) {
-      void el.play().catch(() => {});
-      fadeTo(el, settleVol(), FADE_MS);
+      if (el.paused) playWhenAllowed(el);
+      else fadeTo(el, settleVol(), FADE_MS);
     } else {
+      clearGesture();
       fadeTo(el, 0, FADE_MS * 0.75, () => {
         el.pause();
       });
@@ -132,6 +192,7 @@ export function useSceneBgm(sceneId: WorkSceneId, playing: boolean) {
     });
     return () => {
       unduck();
+      clearGesture();
       bumpEpoch();
       dispose(audioRef.current);
       audioRef.current = null;

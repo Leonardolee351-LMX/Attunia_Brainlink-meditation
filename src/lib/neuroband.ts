@@ -1,18 +1,27 @@
 /**
- * 脑电设备接入层(Web Bluetooth)。
+ * 生物信号设备接入层(Web Bluetooth / Web Serial)。
  *
- * 目前支持/预留三类设备:
+ * 目前支持/预留:
  * 1. BrainLink 头环(宏智力):BLE 串口透传,service 0xFFE0 / notify 特征 0xFFE1,
- *    数据为 TGAM 风格分包协议(0xAA 0xAA 同步头),可解出 attention / meditation / 信号质量
+ *    数据为 TGAM 风格分包协议(0xAA 0xAA 同步头),57600,可解出 attention / meditation / 信号质量
  * 2. 湿电极耳夹设备(自研):预留同样的连接通路,硬件确定后替换厂商 UUID 与数据解析
  * 3. 任意演示设备:acceptAllDevices 兜底连接
+ * 4. 自定制 Grove GSR 皮电:CH340 USB 串口,9600 8N1 ASCII(见 gsr.ts),与 ThinkGear 分开,切勿混用波特率
  *
  * 浏览器不支持(如 iOS Safari)或用户取消时,调用方降级为模拟信号。
  */
 
+import {
+  CH340_USB_VENDOR_ID,
+  GSR_BAUD,
+  GsrAsciiParser,
+  isCh340Usb,
+  type GsrSample,
+} from "./gsr";
+
 // ───────────────────────────── 通用类型 ─────────────────────────────
 
-export type DeviceKind = "brainlink" | "earclip" | "generic";
+export type DeviceKind = "brainlink" | "earclip" | "generic" | "gsr";
 
 export interface BandConnection {
   /** 设备自报名字,如 "BrainLink Pro" */
@@ -79,9 +88,9 @@ export async function connectBandViaBluetooth(): Promise<BandConnection> {
 
 /** BrainLink 一次解析出的数据点 */
 export interface BrainLinkSample {
-  /** 专注度 eSense,0~100 */
+  /** 专注度 attention / concentration eSense,0~100。来自 0x04。 */
   attention: number | null;
-  /** 放松度 eSense,0~100 */
+  /** 冥想度 meditation eSense,0~100。来自 0x05，不要和 0x04 专注度对调。 */
   meditation: number | null;
   /** 信号质量,0=最好,200=未佩戴 */
   signal: number | null;
@@ -100,10 +109,12 @@ export interface BrainLinkConnection extends BandConnection {
  * 数据包结构:[0xAA][0xAA][LENGTH][PAYLOAD...][CHECKSUM]
  * PAYLOAD 由若干 [CODE][VALUE...] 组成:
  *   0x02 → 信号质量(1 字节,0 最好,200 未佩戴)
- *   0x04 → attention eSense(1 字节,0~100)
- *   0x05 → meditation eSense(1 字节,0~100)
+ *   0x04 → attention / concentration / 专注 (1 字节,0~100)
+ *   0x05 → meditation / 冥想 (1 字节,0~100)
  *   0x80 → 原始脑波(后跟 2 字节长度,3 字节数据)——本层跳过
  *   0x83 → 八通道功率(后跟 1 字节长度 0x18,24 字节数据)——本层跳过
+ * 官方 TGAM.py 在 AA AA 20 大包中: c[32] 是 attention, c[34] 是 meditation
+ * (即 payload 里 0x04 后一字节、0x05 后一字节)。其折线图把这两列的颜色标题写反了，以打印字段和字节码为准。
  */
 /** ThinkGear / TGAM 分包解析。BLE notify 与 COM 字节流共用。 */
 export class ThinkGearParser {
@@ -242,7 +253,16 @@ export async function connectBrainLinkWebSerial(): Promise<BrainLinkConnection> 
     throw new BandConnectError("cancelled", (e as Error).message);
   }
   try {
-    await port.open({ baudRate: 57600 });
+    if (port.readable || port.writable) {
+      try {
+        await port.close();
+      } catch {
+        /* 刷新后可能仍占用，先释放再打开 */
+      }
+    }
+    if (!port.readable) {
+      await port.open({ baudRate: 57600 });
+    }
   } catch (e) {
     throw new BandConnectError("failed", (e as Error).message);
   }
@@ -267,8 +287,133 @@ export async function connectBrainLinkWebSerial(): Promise<BrainLinkConnection> 
   })();
 
   return {
-    name: port.getInfo().usbProductId ? `USB 串口 ${port.getInfo().usbProductId}` : "BrainLink Lite · Web Serial",
+    name: isCh340Usb(port.getInfo())
+      ? "TGAM · CH340 · Web Serial @57600"
+      : port.getInfo().usbProductId
+        ? `USB 串口 ${port.getInfo().usbProductId} @57600`
+        : "BrainLink Lite · Web Serial @57600",
     kind: "brainlink",
+    real: true,
+    server: null,
+    onSample(cb) {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
+    disconnect() {
+      stopped = true;
+      try {
+        void reader?.cancel();
+      } catch {
+        /* ignore */
+      }
+      try {
+        void port.close();
+      } catch {
+        /* ignore */
+      }
+      listeners.clear();
+    },
+  };
+}
+
+
+// ───────────────────────────── Grove GSR / CH340 ─────────────────────────────
+
+export interface GsrConnection extends BandConnection {
+  kind: "gsr";
+  onSample(cb: (s: GsrSample) => void): () => void;
+  disconnect(): void;
+}
+
+/**
+ * Chrome / Edge Web Serial：打开 CH340 口，按 9600 8N1 读 Grove GSR ASCII 行。
+ * 打开端口可能因 DTR 复位 Arduino，读循环会一直等，不必发启动指令。
+ * 这与 connectBrainLinkWebSerial（57600 ThinkGear）是两条互不混用的通路。
+ */
+export async function connectGsrWebSerial(): Promise<GsrConnection> {
+  if (!isWebSerialAvailable()) {
+    throw new BandConnectError(
+      "unsupported",
+      "当前浏览器不支持 Web Serial。请用 Chrome / Edge 连接 CH340 皮电串口。",
+    );
+  }
+  const serial = navigator.serial;
+  if (!serial) {
+    throw new BandConnectError("unsupported", "当前浏览器不支持 Web Serial");
+  }
+  let port: SerialPort;
+  try {
+    // 优先列出 CH340；若系统过滤后没有设备，再弹出全部串口供手动选择。
+    try {
+      port = await serial.requestPort({ filters: [{ usbVendorId: CH340_USB_VENDOR_ID }] });
+    } catch (e) {
+      const msg = (e as Error).message || "";
+      if (/No port selected|USER_CANCELLED|NotFoundError/i.test((e as Error).name + " " + msg)) {
+        // 可能只是没有匹配过滤器的口，改不筛选再试一次会再弹窗；若用户已取消则抛出。
+        if ((e as Error).name === "NotFoundError") {
+          port = await serial.requestPort();
+        } else {
+          throw e;
+        }
+      } else {
+        throw e;
+      }
+    }
+  } catch (e) {
+    throw new BandConnectError("cancelled", (e as Error).message);
+  }
+  try {
+    if (port.readable || port.writable) {
+      try {
+        await port.close();
+      } catch {
+        /* 刷新后可能仍占用 */
+      }
+    }
+    if (!port.readable) {
+      await port.open({
+        baudRate: GSR_BAUD,
+        dataBits: 8,
+        stopBits: 1,
+        parity: "none",
+        flowControl: "none",
+      });
+    }
+  } catch (e) {
+    throw new BandConnectError(
+      "failed",
+      `${(e as Error).message}。请确认 COM 口未被串口监视器或其他程序占用。`,
+    );
+  }
+
+  const parser = new GsrAsciiParser();
+  const listeners = new Set<(s: GsrSample) => void>();
+  let stopped = false;
+  const reader = port.readable?.getReader();
+  const info = port.getInfo();
+  const name = isCh340Usb(info)
+    ? "Grove GSR · CH340 · Web Serial @9600"
+    : info.usbProductId
+      ? `Grove GSR · USB 串口 ${info.usbProductId} @9600`
+      : "Grove GSR · Web Serial @9600";
+
+  void (async () => {
+    if (!reader) return;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done || stopped) break;
+        if (!value) continue;
+        for (const s of parser.push(value)) listeners.forEach((cb) => cb(s));
+      }
+    } catch {
+      /* 端口被关闭 */
+    }
+  })();
+
+  return {
+    name,
+    kind: "gsr",
     real: true,
     server: null,
     onSample(cb) {

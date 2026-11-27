@@ -84,6 +84,33 @@ const memorySchema = z
   })
   .optional();
 
+const eegWindowSchema = z.object({
+  source: z.enum(["live", "demo", "unpaired"]),
+  durationMs: z.number().min(0).max(15_000),
+  modality: z.enum(["eeg", "gsr"]).optional(),
+  samples: z
+    .array(
+      z.object({
+        t: z.number(),
+        arousal: z.number().min(0).max(100),
+        focus: z.number().min(0).max(100),
+        calm: z.number().min(0).max(100),
+        attention: z.number().min(0).max(100).nullable().optional(),
+        meditation: z.number().min(0).max(100).nullable().optional(),
+        signal: z.number().min(0).max(200).nullable().optional(),
+      }),
+    )
+    .max(400),
+  rawHint: z
+    .object({
+      n: z.number(),
+      range: z.number(),
+      std: z.number(),
+    })
+    .optional(),
+});
+
+
 export const agentRouter = createRouter({
   /** 预设数据:3 个目标 + 5 类计划 + 演示档案 */
   presets: publicQuery.query(() => ({
@@ -106,12 +133,20 @@ export const agentRouter = createRouter({
         state: stateSchema.optional(),
         llm: llmSchema,
         memory: memorySchema,
+        window: eegWindowSchema.optional(),
       }),
     )
     .mutation(async ({ input }) => {
       const memory = mergeAndPersistMemory(input.memory as UserMemory | undefined);
       const agent = new SingleAgent();
-      const result = await agent.chat(input.message, input.history, input.state, input.llm, memory);
+      const result = await agent.chat(
+        input.message,
+        input.history,
+        input.state,
+        input.llm,
+        memory,
+        input.window,
+      );
       const top = result.recommendations[0];
       const comboStep = result.combo?.steps[0];
       const digestMemory = appendChatDigest(
@@ -120,6 +155,33 @@ export const agentRouter = createRouter({
           goalId: result.intent.goalId,
           planId: top?.plan.id ?? comboStep?.planId ?? null,
           planName: top?.plan.name ?? comboStep?.name ?? null,
+        }),
+        memory,
+      );
+      return { ...result, memory: digestMemory };
+    }),
+
+  /** 首页开屏：采集约 3 秒波形后，由 MiniMax 结合评测集给出判定、反馈、目标与训练计划 */
+  homeBrief: publicQuery
+    .input(
+      z.object({
+        window: eegWindowSchema,
+        state: stateSchema.optional(),
+        llm: llmSchema,
+        memory: memorySchema,
+      }),
+    )
+    .mutation(async ({ input }) => {
+      const memory = mergeAndPersistMemory(input.memory as UserMemory | undefined);
+      const agent = new SingleAgent();
+      const result = await agent.homeBrief(input.window, input.state, input.llm, memory);
+      const top = result.recommendations[0];
+      const digestMemory = appendChatDigest(
+        compressChatTurn({
+          userMessage: "（首页 3 秒脑电开屏）",
+          goalId: result.intent.goalId,
+          planId: top?.plan.id ?? null,
+          planName: top?.plan.name ?? null,
         }),
         memory,
       );

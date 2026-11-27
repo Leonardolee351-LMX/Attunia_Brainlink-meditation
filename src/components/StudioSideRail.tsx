@@ -1,17 +1,27 @@
 /**
- * 工作室画板左侧三栏（贴窗口最左 24px）：开屏入口 / 提醒机制 / 模拟脑电。
+ * 工作室画板左侧栏（贴窗口最左 24px）：开屏入口 / 提醒机制 / 模拟脑电 / 头环配对。
  * 不进手机内 UI。
  */
 import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { IconArrow } from "@/components/icons/IconArrow";
 import {
+  BandConnectError,
+  connectBrainLinkWebSerial,
+  isWebSerialAvailable,
+} from "@/lib/neuroband";
+import {
   canAdjustDemoBio,
   getLiveSnapshot,
+  holdWebSerialConnection,
   isLiveHardware,
+  serialBridgeBase,
   setDemoBio,
   startDemoLive,
+  startSerialLive,
+  stopLive,
   subscribeLive,
+  subscribeLiveStatus,
   type LiveBio,
 } from "@/lib/live-device";
 import { WORK_SCENES } from "@/lib/scenes";
@@ -86,13 +96,58 @@ export default function StudioSideRail({ showSplash }: { showSplash: boolean }) 
   const [panel, setPanel] = useState<PanelKind>(null);
   const [bio, setBio] = useState<LiveBio | null>(() => getLiveSnapshot().last);
   const [hardware, setHardware] = useState(() => isLiveHardware());
+  const [deviceName, setDeviceName] = useState(() => getLiveSnapshot().deviceName);
+  const [pairBusy, setPairBusy] = useState(false);
+  const [pairError, setPairError] = useState<string | null>(null);
 
   useEffect(() => {
-    return subscribeLive((b) => {
+    const offBio = subscribeLive((b) => {
       setBio(b);
       setHardware(isLiveHardware());
     });
+    const offStatus = subscribeLiveStatus(() => {
+      const snap = getLiveSnapshot();
+      setHardware(isLiveHardware());
+      setDeviceName(snap.deviceName);
+    });
+    return () => {
+      offBio();
+      offStatus();
+    };
   }, []);
+
+  const togglePair = async () => {
+    if (pairBusy) return;
+    setPairError(null);
+    if (isLiveHardware()) {
+      stopLive();
+      return;
+    }
+    setPairBusy(true);
+    try {
+      let bridgeUp = false;
+      try {
+        const res = await fetch(`${serialBridgeBase()}/health`, { signal: AbortSignal.timeout(800) });
+        bridgeUp = res.ok;
+      } catch {
+        bridgeUp = false;
+      }
+      if (bridgeUp) {
+        await startSerialLive("COM11", { protocol: "thinkgear" });
+        return;
+      }
+      if (!isWebSerialAvailable()) {
+        throw new Error("本机串口桥未启动，且当前浏览器不能直接打开串口。请用 Chrome / Edge。");
+      }
+      const conn = await connectBrainLinkWebSerial();
+      holdWebSerialConnection(conn);
+    } catch (e) {
+      if (e instanceof BandConnectError && e.kind === "cancelled") return;
+      setPairError(e instanceof Error ? e.message : "连接失败");
+    } finally {
+      setPairBusy(false);
+    }
+  };
 
   const demoOk = canAdjustDemoBio();
 
@@ -224,7 +279,49 @@ export default function StudioSideRail({ showSplash }: { showSplash: boolean }) 
             </span>
           </button>
         </RailCard>
+
+        <RailCard className={hardware ? "ring-1 ring-[#B8F2C9]/70" : ""}>
+          <button
+            type="button"
+            onClick={() => void togglePair()}
+            disabled={pairBusy}
+            className={`flex w-full flex-col items-center gap-1.5 px-2 py-3 text-ink transition hover:bg-mint/60 disabled:opacity-70 ${
+              hardware ? "bg-mint/40" : ""
+            }`}
+            title={
+              hardware
+                ? `断开 ${deviceName || "头环"}，释放端口`
+                : "连接 TGAM（优先 COM11），开始接收数据"
+            }
+          >
+            <span
+              className={`flex h-10 w-10 items-center justify-center rounded-full text-[12px] font-bold ${
+                hardware ? "bg-[#B8F2C9] text-ink" : "bg-ink/8 text-ink"
+              }`}
+            >
+              {pairBusy ? "…" : hardware ? "开" : "关"}
+            </span>
+            <span className="max-w-[4.5rem] text-center text-[11px] leading-snug font-semibold">
+              {pairBusy ? "连接中" : hardware ? "断开" : "配对"}
+            </span>
+          </button>
+        </RailCard>
       </aside>
+
+      {pairError && (
+        <div className="pointer-events-auto fixed top-[auto] left-6 z-[71] hidden w-[220px] rounded-[18px] bg-white px-3 py-2.5 text-[11px] leading-relaxed text-ink/75 shadow-[0_12px_32px_-14px_rgba(17,17,17,0.28)] ring-1 ring-ink/8 sm:block"
+          style={{ top: "340px" }}
+        >
+          <p>{pairError}</p>
+          <button
+            type="button"
+            className="mt-1.5 font-semibold text-ink underline-offset-2 hover:underline"
+            onClick={() => setPairError(null)}
+          >
+            关闭
+          </button>
+        </div>
+      )}
 
       {panel === "detect" && (
         <div className="pointer-events-auto fixed top-[52px] left-[108px] z-[70] hidden max-h-[min(780px,calc(100dvh-4rem))] w-[min(320px,calc(100vw-140px))] overflow-y-auto rounded-[24px] bg-white p-4 shadow-[0_20px_48px_-20px_rgba(17,17,17,0.35)] ring-1 ring-ink/8 sm:block">

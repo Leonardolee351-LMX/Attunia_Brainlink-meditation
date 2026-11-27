@@ -6,31 +6,75 @@ $ErrorActionPreference = "Continue"
 Set-Location -LiteralPath $PSScriptRoot
 
 function Add-PathIfExists([string]$dir) {
-  if ($dir -and (Test-Path $dir)) {
+  if ($dir -and (Test-Path -LiteralPath $dir)) {
     $env:Path = "$dir;$env:Path"
   }
 }
 
+function Add-OfficialPythonPaths {
+  # Official CPython 3.10 (pyserial) must precede Anaconda and the Windows Store stub.
+  foreach ($ver in @("Python310", "Python312", "Python313", "Python311")) {
+    $root = Join-Path $env:LOCALAPPDATA "Programs\Python\$ver"
+    Add-PathIfExists $root
+    Add-PathIfExists (Join-Path $root "Scripts")
+    Add-PathIfExists "C:\$ver"
+    Add-PathIfExists "C:\$ver\Scripts"
+  }
+}
+
+function Resolve-AttuniaPython {
+  $candidates = @()
+  if ($env:PYTHON -and (Test-Path -LiteralPath $env:PYTHON)) { $candidates += $env:PYTHON }
+  foreach ($ver in @("Python310", "Python312", "Python313", "Python311")) {
+    $candidates += (Join-Path $env:LOCALAPPDATA "Programs\Python\$ver\python.exe")
+    $candidates += "C:\$ver\python.exe"
+  }
+  foreach ($exe in $candidates) {
+    if ($exe -and (Test-Path -LiteralPath $exe)) { return $exe }
+  }
+  $py = Get-Command py -ErrorAction SilentlyContinue
+  if ($py) {
+    try {
+      $exe = & $py.Source -3.10 -c "import sys; print(sys.executable)" 2>$null
+      if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path -LiteralPath $exe.Trim())) {
+        return $exe.Trim()
+      }
+    } catch {}
+  }
+  foreach ($cmd in @(Get-Command python -All -ErrorAction SilentlyContinue)) {
+    $p = $cmd.Source
+    if (-not $p) { continue }
+    if ($p -match "WindowsApps|anaconda|miniconda") { continue }
+    return $p
+  }
+  return $null
+}
+
 function Ensure-Path {
   Write-Host "[0/5] Prepare PATH ..."
+  Add-OfficialPythonPaths
   Add-PathIfExists "D:\node.js"
   Add-PathIfExists "$env:ProgramFiles\nodejs"
   Add-PathIfExists "${env:ProgramFiles(x86)}\nodejs"
   Add-PathIfExists "$env:LOCALAPPDATA\Programs\nodejs"
-  Add-PathIfExists "$env:LOCALAPPDATA\Programs\Python\Python312"
-  Add-PathIfExists "$env:LOCALAPPDATA\Programs\Python\Python312\Scripts"
-  Add-PathIfExists "$env:LOCALAPPDATA\Programs\Python\Python311"
-  Add-PathIfExists "$env:LOCALAPPDATA\Programs\Python\Python311\Scripts"
+}
+
+function Get-NpmCmd {
+  $cmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
+  if ($cmd) { return $cmd.Source }
+  return "npm.cmd"
 }
 
 function Ensure-Node {
   Write-Host "[1/5] Ensure Node.js runtime ..."
-  try {
-    $null = Get-Command node -ErrorAction Stop
-    $null = Get-Command npm -ErrorAction Stop
-    Write-Host "      found node $(node -v) / npm $(npm -v)"
+  $node = Get-Command node -ErrorAction SilentlyContinue
+  $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue
+  if ($node -and $npm) {
+    $nodeVer = node -v
+    $npmVer = cmd /c "npm.cmd -v"
+    Write-Host "      found node $nodeVer / npm $npmVer"
     return
-  } catch {}
+  }
 
   Write-Host "      Node missing. Trying winget install OpenJS.NodeJS.LTS ..."
   if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
@@ -42,7 +86,9 @@ function Ensure-Node {
   Add-PathIfExists "$env:ProgramFiles\nodejs"
   Add-PathIfExists "$env:LOCALAPPDATA\Programs\nodejs"
   try {
-    Write-Host "      node $(node -v) / npm $(npm -v)"
+    $nodeVer = node -v
+    $npmVer = cmd /c "npm.cmd -v"
+    Write-Host "      node $nodeVer / npm $npmVer"
   } catch {
     Write-Host "[ERROR] Node still not on PATH. Re-open Explorer and run again."
     Read-Host "Press Enter to exit"
@@ -57,12 +103,13 @@ function Ensure-NpmDeps {
     Read-Host "Press Enter to exit"
     exit 1
   }
+  $npm = Get-NpmCmd
   if (-not (Test-Path "node_modules\vite\package.json")) {
     Write-Host "      npm install ..."
-    npm install
+    & $npm install
   } else {
     Write-Host "      refreshing deps ..."
-    npm install --no-fund --no-audit
+    & $npm install --no-fund --no-audit
   }
   if ($LASTEXITCODE -ne 0) {
     Write-Host "[ERROR] npm install failed."
@@ -91,20 +138,30 @@ function Ensure-LocalConfig {
   Write-Host "      local config OK."
 }
 
+function Test-LocalApp {
+  try {
+    $code = & curl.exe -s -o $null -m 2 -w "%{http_code}" http://127.0.0.1:3000/ 2>$null
+    if ($LASTEXITCODE -eq 0 -and $code -and [int]$code -ge 200) { return $true }
+  } catch {}
+  return $false
+}
+
 function Ensure-PythonBridge {
-  Write-Host "[4/5] Optional BrainLink serial-bridge runtime ..."
-  $bridge = Join-Path (Split-Path $PSScriptRoot -Parent) "collector\serial_bridge.py"
-  if (-not (Test-Path $bridge)) {
+  Write-Host "[4/5] Optional serial-bridge runtime (ThinkGear COM11 57600 / Grove GSR 9600) ..."
+  $inRepo = Join-Path $PSScriptRoot "collector\serial_bridge.py"
+  $sibling = Join-Path (Split-Path $PSScriptRoot -Parent) "collector\serial_bridge.py"
+  $bridge = if (Test-Path -LiteralPath $inRepo) { $inRepo } elseif (Test-Path -LiteralPath $sibling) { $sibling } else { $inRepo }
+  $py = Resolve-AttuniaPython
+  if ($py) { $env:PYTHON = $py }
+  if (-not (Test-Path -LiteralPath $bridge)) {
     Write-Host "      serial_bridge.py not found (demo / Web Serial still OK)"
     return
   }
-  $py = $null
-  if (Get-Command python -ErrorAction SilentlyContinue) { $py = "python" }
-  elseif (Get-Command py -ErrorAction SilentlyContinue) { $py = "py" }
   if (-not $py) {
-    Write-Host "      Python not found; skip pyserial."
+    Write-Host "      Official Python not found; skip pyserial. Demo / Web Serial still OK."
     return
   }
+  Write-Host "      python: $py"
   & $py -c "import serial" 2>$null
   if ($LASTEXITCODE -ne 0) {
     Write-Host "      installing pyserial ..."
@@ -113,6 +170,7 @@ function Ensure-PythonBridge {
     Write-Host "      pyserial OK."
   }
   Write-Host "      bridge script: $bridge"
+  Write-Host "      Bridge starts with the app and does not open a COM port until you pair."
 }
 
 Write-Host ""
@@ -133,8 +191,16 @@ Write-Host "[5/5] Start product  http://localhost:3000"
 Write-Host "      Close this window to stop the server."
 Write-Host ""
 
-Start-Process "http://localhost:3000/" -ErrorAction SilentlyContinue
-npm run dev
+if (Test-LocalApp) {
+  Write-Host "      Port 3000 is already serving. Opening the existing app."
+  Start-Process "http://localhost:3000/"
+  Read-Host "Press Enter to exit"
+  exit 0
+}
+
+Start-Process cmd.exe -ArgumentList '/c','timeout /t 4 /nobreak >nul & start http://localhost:3000/' -WindowStyle Hidden
+$npm = Get-NpmCmd
+& $npm run dev
 Write-Host ""
 Write-Host "Server stopped (exit $LASTEXITCODE)."
 Read-Host "Press Enter to exit"

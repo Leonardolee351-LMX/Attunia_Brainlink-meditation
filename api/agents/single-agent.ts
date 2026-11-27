@@ -20,12 +20,21 @@ import type {
   NovaTraceStep,
   UserMemory,
   UserState,
+  EegWindowInput,
 } from "@contracts/agents";
 import { getGoal, GOALS, PLANS } from "./data/presets";
 import { matchPlans } from "./matching/engine";
 import { getLLMProvider, OpenAICompatibleProvider } from "./llm/provider";
 import { memoryToText, recentPlanIds, rebuildHabits, summarizeMemory } from "@contracts/agents";
-import { assessState } from "./state-assessment";
+import { assessState, assessWindow } from "./state-assessment";
+import { summarizeWindow, summaryToText } from "./waveform-window";
+import {
+  defaultGoalForLabel,
+  evalRubricText,
+  exemplarsToText,
+  loadEvalBundle,
+  nearestEvalExemplars,
+} from "./eval-context";
 import { detectCrisis } from "./crisis";
 
 /** 脚手架阶段:模拟 NeuroBand 读数。接硬件后替换为真实数据流。 */
@@ -63,6 +72,7 @@ export class SingleAgent {
     state?: UserState,
     llmOverride?: LLMConfig,
     memory?: UserMemory,
+    window?: EegWindowInput,
   ): Promise<ChatAgentReply> {
     const llm = getLLMProvider(llmOverride);
     const trace: NovaTraceStep[] = [];
@@ -114,7 +124,22 @@ export class SingleAgent {
     }
 
     // ── Step 2: 状态合成 ──
-    const baseState = state ?? DEFAULT_STATE;
+    let baseState = state ?? DEFAULT_STATE;
+    const windowSummary = window ? summarizeWindow(window) : null;
+    if (windowSummary && windowSummary.uniqueCount && windowSummary.source !== "unpaired") {
+      baseState = {
+        ...baseState,
+        arousal: Math.round(windowSummary.means.arousal),
+        focus: Math.round(windowSummary.means.focus),
+        calm: Math.round(windowSummary.means.calm),
+      };
+      trace.push({
+        key: "state",
+        title: "采集窗口",
+        detail: summaryToText(windowSummary),
+        engine: "policy",
+      });
+    }
     const mergedState = applyStateHints(baseState, intent);
     trace.push(this.traceState(baseState, mergedState, intent));
 
@@ -145,7 +170,9 @@ export class SingleAgent {
     });
 
     // ── Step 2.6: 状态评测(数值 → 被命名的当下,辅助 Tuno 判断语气与方向) ──
-    const assessment = assessState(mergedState);
+    const assessment = windowSummary
+      ? assessWindow(mergedState, windowSummary)
+      : assessState(mergedState);
     trace.push({
       key: "state",
       title: "状态评测",
@@ -391,6 +418,191 @@ export class SingleAgent {
       engine: "policy",
     };
   }
+
+
+  /**
+   * 首页开屏：用约 3 秒波形变化对照评测集，再请 LLM（默认 MiniMax）写判定、反馈、目标与训练计划。
+   */
+  async homeBrief(
+    window: EegWindowInput,
+    state?: UserState,
+    llmOverride?: LLMConfig,
+    memory?: UserMemory,
+  ): Promise<ChatAgentReply> {
+    const llm = getLLMProvider(llmOverride);
+    const trace: NovaTraceStep[] = [];
+    const summary = summarizeWindow(window);
+    const baseState: UserState = {
+      arousal: summary.uniqueCount ? Math.round(summary.means.arousal) : (state?.arousal ?? DEFAULT_STATE.arousal),
+      focus: summary.uniqueCount ? Math.round(summary.means.focus) : (state?.focus ?? DEFAULT_STATE.focus),
+      calm: summary.uniqueCount ? Math.round(summary.means.calm) : (state?.calm ?? DEFAULT_STATE.calm),
+      sleepHours: state?.sleepHours ?? DEFAULT_STATE.sleepHours,
+      availableMinutes: state?.availableMinutes ?? DEFAULT_STATE.availableMinutes,
+    };
+
+    trace.push({
+      key: "state",
+      title: "采集窗口",
+      detail: summaryToText(summary),
+      engine: "policy",
+    });
+
+    const assessment = assessWindow(baseState, summary);
+    let rubric = "";
+    let exemplarsText = "";
+    let evalDetail = "评测集未能加载，仅使用内置状态评测规则。";
+    try {
+      const bundle = loadEvalBundle();
+      const near = summary.confident ? nearestEvalExemplars(assessment.key, summary, 3) : [];
+      rubric = evalRubricText();
+      exemplarsText = exemplarsToText(near);
+      evalDetail = summary.confident
+        ? `对照 ${bundle.pointer.id}：当前更接近「${assessment.name}」（${assessment.key}）。相近样例 ${near.map((e) => e.id).join("、") || "无"}。`
+        : `已加载 ${bundle.pointer.id}，但本窗还不能自信对照标签。`;
+    } catch {
+      rubric = "评测集读取失败，回退到内置状态评测规则。";
+    }
+    trace.push({
+      key: "state",
+      title: "波形判定 / 评测集对照",
+      detail: `「${assessment.name}」——${assessment.depiction}。此刻需要：${assessment.need}。${evalDetail}`,
+      engine: "policy",
+    });
+
+    const memText = memory ? memoryToText(memory) : "";
+    const memSummary = memory ? summarizeMemory(memory) : null;
+    const prefText =
+      memSummary && memSummary.totalSessions > 0
+        ? [
+            memSummary.favoriteGoal ? `最常练「${getGoal(memSummary.favoriteGoal)!.label}」` : null,
+            memSummary.avgDurationMin ? `平均每次 ${memSummary.avgDurationMin} 分钟` : null,
+            memSummary.improveRate !== null
+              ? `${Math.round(memSummary.improveRate * 100)}% 的训练后唤醒下降`
+              : null,
+          ]
+            .filter(Boolean)
+            .join(",")
+        : "";
+    trace.push({
+      key: "memory",
+      title: "记忆读取",
+      detail: memText
+        ? `记得这个用户:${memText}。偏好:${prefText || "尚未形成"}.`
+        : "还没有这个用户的训练记忆,本次按新用户对待。",
+      engine: "memory",
+    });
+
+    const canRecommend =
+      summary.confident && assessment.key !== "uncertain" && assessment.key !== "unpaired";
+    const goalId = canRecommend ? defaultGoalForLabel(assessment.key) : null;
+    const goal = goalId ? getGoal(goalId) : undefined;
+    const habitPrefs =
+      memory?.habits?.preferredPlanIds ??
+      (memory && memory.sessions.length ? rebuildHabits(memory).preferredPlanIds : undefined);
+    const recommendations = goal
+      ? matchPlans(goal, baseState, PLANS, 3, recentPlanIds(memory), habitPrefs)
+      : [];
+
+    if (goal && recommendations.length) {
+      trace.push({
+        key: "decision",
+        title: "路径决策:推送适配训练",
+        detail: `评测集默认改进目标是「${goal.label}」，交给匹配引擎在现有训练模块里取前三。`,
+        engine: "policy",
+      });
+      trace.push({
+        key: "match",
+        title: "匹配计算",
+        detail: `得分 = 目标亲和 ×50 + 状态适配 ×30 + 时长适配 ×20。`,
+        engine: "matching-rules",
+        extra: recommendations.map(
+          (r, i) =>
+            `${i + 1}. 「${r.plan.name}」 ${r.score} 分(亲和 ${r.breakdown.goalAffinity} / 状态 ${r.breakdown.stateFit} / 时长 ${r.breakdown.durationFit})`,
+        ),
+      });
+    } else {
+      trace.push({
+        key: "decision",
+        title: "路径决策:暂不推荐",
+        detail: "没有可靠的直播波形，先不推送训练计划，避免把猜测当成适配方案。",
+        engine: "policy",
+      });
+    }
+
+    const unpairedHint =
+      summary.source === "unpaired"
+        ? "我还没有采到你这一刻的脑电。先在左侧点「配对」，让我采集约 3 秒波形，再根据评测集判断状态并推送训练。"
+        : undefined;
+
+    const briefInput = {
+      windowText: summaryToText(summary),
+      live: summary.source === "live" && summary.modality !== "gsr",
+      confident: summary.confident,
+      stateName: assessment.name,
+      stateDepiction: assessment.depiction,
+      stateNeed: assessment.need,
+      evalRubric: rubric,
+      evalExemplars: exemplarsText,
+      memory: memText || undefined,
+      preferences: prefText || undefined,
+      goalLabel: goal?.label ?? null,
+      topPlanNames: recommendations.map((r) => r.plan.name),
+      topPlanWhy: recommendations[0]?.why ?? [],
+      unpairedHint,
+    };
+    const reply = llm.composeHomeBrief
+      ? await llm.composeHomeBrief(briefInput)
+      : await llm.composeReply({
+          message: "（首页 3 秒脑电开屏）",
+          historyTail: [],
+          intent: {
+            goalId,
+            goalIds: goalId ? [goalId] : [],
+            availableMinutes: baseState.availableMinutes,
+            stateHints: [],
+            confidence: summary.confident ? 0.8 : 0.2,
+          },
+          goalLabel: goal?.label ?? null,
+          topPlanNames: recommendations.map((r) => r.plan.name),
+          topPlanWhy: recommendations[0]?.why ?? [],
+          followUpQuestion: unpairedHint ?? null,
+          memory: memText || undefined,
+          preferences: prefText || undefined,
+          stateName: assessment.name,
+          stateDepiction: assessment.depiction,
+          stateNeed: assessment.need,
+        });
+
+    const fellBack =
+      llm instanceof OpenAICompatibleProvider && llm.lastFallback === "composeHomeBrief";
+    trace.push({
+      key: "reply",
+      title: "回复生成",
+      detail: fellBack
+        ? `LLM(${llm.name})生成失败,已自动降级为模板回复。`
+        : llm.name === "rule"
+          ? "模板回复（未走 MiniMax）。"
+          : `由 ${llm.name} 根据 3 秒波形变化与评测集对照生成判定、反馈、改进目标和训练计划。`,
+      engine: fellBack ? "rule" : llm.name,
+    });
+
+    return {
+      reply,
+      intent: {
+        goalId,
+        goalIds: goalId ? [goalId] : [],
+        availableMinutes: baseState.availableMinutes,
+        stateHints: [],
+        confidence: summary.confident ? 0.8 : 0.2,
+      },
+      recommendations,
+      combo: null,
+      followUpQuestion: unpairedHint ?? null,
+      engine: llm.name,
+      trace,
+    };
+  }
+
 
   /** 组合方案:每个目标取匹配分最高的计划,按目标顺序串联 */
   private buildCombo(goalIds: GoalId[], state: UserState): ComboRecommendation {

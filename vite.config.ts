@@ -13,12 +13,23 @@ export default defineConfig({
     ...(process.env.VITE_STATIC === "1"
       ? [react()]
       : [
-          devServer({ entry: "api/boot.ts", exclude: [/^\/(?!api\/).*$/] }),
+          devServer({
+            entry: "api/boot.ts",
+            exclude: [
+              // Let Vite handle non-API assets...
+              /^\/(?!api\/).*$/,
+              // ...and frontend imports of API TypeScript modules (e.g. presets.ts).
+              // Otherwise Hono swallows /api/*.ts and the whole React tree fails to mount.
+              /^\/api\/.*\.(ts|tsx)(\?.*)?$/,
+            ],
+          }),
           react(),
         ]),
   ],
   server: {
+    host: true,
     port: 3000,
+    strictPort: true,
     proxy: {
       "/serial-bridge": {
         target: "http://127.0.0.1:8765",

@@ -122,7 +122,8 @@ npm -v
    - 探测 / 必要时用 winget 安装 **Node.js LTS**  
    - `npm install` 部署产品依赖  
    - 生成本机配置：`.env`、`config/llm-apis.local.md`、`config/media-apis.local.md`  
-   - 若本机有 Python，尝试安装 **pyserial**（BrainLink Lite 串口桥可选）  
+   - 优先使用官方 **Python 3.10**（本机带 pyserial 的 CPython），避免误用 Anaconda / Windows Store 的 python；必要时安装 **pyserial**  
+   - 串口桥脚本在仓库内 `collector/serial_bridge.py`（ThinkGear 默认 COM11 / 57600，Grove GSR 为 9600）。服务启动时只监听桥，**不会自动打开串口**，需在页面里点「配对」  
    - 启动开发服务并打开 **http://localhost:3000**  
 3. 也可右键运行 `start.ps1`  
 4. **关掉启动窗口 = 停止服务**
@@ -201,6 +202,18 @@ App 内若有 LLM 设置面板，也可切换引擎；本机 local 文件里的�
 - 可先选 **演示信号** 体验产品流程（无真机数据）
 
 **后续：** 接入层已按设备族预留扩展；其它品牌脑电设备将逐步接入，使用方式会在本 README 更新。
+
+### 5b. 连接自定制 Grove GSR / CH340 皮电
+
+这不是 BrainLink ThinkGear。Arduino + CH340 USB 串口走 **9600 8N1** ASCII，详见 `docs/gsr-ch340.md`。
+
+1. 用 USB 接上 CH340 板（设备管理器里常见 `USB-SERIAL CH340 (COM10)`），关掉 Arduino 串口监视器
+2. 确认已烧录 `AnalogReadSerial.ino` 或 `Arduino_GSR.ino`（`Serial.begin(9600)`）
+3. 用 Chrome / Edge 打开设备页：
+   - 本机串口桥若扫到 CH340，点 **连接 Grove GSR · COMx**
+   - 否则点 **其他连接方式** → **皮电 GSR 串口**，在弹窗里选 CH340 口
+4. 页面展示原始 ADC、电阻、电导。打开端口可能复位 Arduino，请等几秒；若一直没数据，检查草图、供电、以及 COM 口是否被占用
+5. 不要把该口按 57600 / ThinkGear 打开。训练页若出现平静/唤醒，会标明来源是皮电，不是头环 attention / meditation
 
 ### 6. 日常使用怎么玩
 

@@ -1,48 +1,86 @@
-# GitHub Pages 部署说明
+# 线上预览：GitHub Pages vs 完整 Agent 原型
 
-## 为什么之前打开是空白？
+## 一句话结论
 
-旧 workflow（`static.yml` / Jekyll）把**仓库源码**原样挂到 Pages。  
-线上 `index.html` 里是：
+| 目标 | 怎么做 |
+|---|---|
+| **只看静态 UI 壳**（开屏/页面骨架） | GitHub Pages 可以（必须部署 `vite build` 产物，不是源码） |
+| **线上可点、可聊、Agent/LLM/TTS 真跑** | **不能**单靠 Pages；要部署 **Node 全栈**（本仓已有 `npm run build && npm start`） |
 
-```html
-<script type="module" src="/src/main.tsx"></script>
+GitHub Pages **只托管静态文件**，不会执行 `api/` 里的 Node。Attunia 的 tRPC、会诊、对话、TTS 都在后端，所以「Agent 运作 + 线上可预览」= 前端静态资源 + **同一台/另一个 Node 服务**。
+
+---
+
+## 为什么 Pages 现在仍像打不开？
+
+常见三种情况：
+
+1. **仍在发源码 `index.html`**（`<script src="/src/main.tsx">`）→ 白屏  
+2. **Settings → Pages** 还勾着 “Deploy from a branch / main”，把 Actions 产物盖掉  
+3. **静态壳出来了，但 `/api/trpc` 404** → 页面能进，对话/会诊挂（这是预期，除非接了后端）
+
+正确 Pages 设置：
+
+- Source = **GitHub Actions**（不要 Deploy from branch）  
+- Workflow = `.github/workflows/deploy-pages.yml`  
+- URL：https://leonardolee351-lmx.github.io/Attunia_Brainlink-meditation/
+
+请在浏览器打开后 **F12 → Network**：  
+- 若请求的是 `/src/main.tsx` → 仍是错误部署  
+- 若是 `/Attunia_Brainlink-meditation/assets/index-*.js` → 静态构建已生效  
+
+---
+
+## 想要「Agent 也运作」的推荐架构
+
+本仓库生产模式已经是 **一体**：
+
+```text
+浏览器  →  同一域名
+            ├─ /          静态 SPA（dist/public）
+            └─ /api/trpc  Hono + Agent + LLM
 ```
 
-浏览器不能直接跑 TypeScript / Vite 源码，所以看起来「没有界面」。
-
-正确做法：在 Actions 里 `vite build`，只上传 `dist/public`。
-
-## 现在怎么部署
-
-- Workflow：`.github\workflows\deploy-pages.yml`
-- 推送 `main` 或手动 Run workflow
-- 站点：`https://leonardolee351-lmx.github.io/Attunia_Brainlink-meditation/`
-- Repo Settings → Pages → Source 选 **GitHub Actions**
-
-本地预览静态包：
+本地等价：
 
 ```bash
-set VITE_BASE=/Attunia_Brainlink-meditation/
-set VITE_STATIC=1
-npx vite build
-npx vite preview --base /Attunia_Brainlink-meditation/
+npm run build
+npm start   # 读 PORT，默认 3000
 ```
 
-## 重要限制（想「网上直接操作原型」必读）
+### 方案 A（推荐）：Render / Railway / Fly 部署全栈
 
-| 能力 | GitHub Pages | 需要 Node 主机 |
-|---|---|---|
-| 开屏 / 导航 / 静态 UI | ✅ | — |
-| tRPC / Agent 对话 / 会诊 / TTS | ❌ | ✅（`npm run build && npm start`） |
-| 本机 BrainLink 串口桥 | ❌ | ✅（本机 `:8765` 或 Web Serial） |
+把整个 Node 服务挂到公网，一个 URL 就能预览 + 调 Agent。
 
-**Pages 只是静态前端。** Attunia 的 Agent、LLM、TTS、会话逻辑都在 `api/`，Pages 不能跑 Node。
+环境变量至少需要（按你现有 `api/lib/env` / `config`）：
 
-若要「打开链接就能点、能聊、能出训练」：
+- LLM API Key（奇绩等，**勿写进 git**；在托管面板配 Secrets）
+- `NODE_ENV=production`
+- `PORT`（平台通常自动注入）
 
-1. **前端**继续用 Pages（或同一静态托管）  
-2. **后端**部署到 Railway / Render / Fly / 自有 VPS，跑 `dist/boot.js`  
-3. 前端把 tRPC 指到该 API 源（需再开一小票改 `src/providers/trpc.tsx` 的 `url`）
+注意：
 
-纯路演静态页可先开：[`docs/agent-lab/pitch/index.html`](./pitch/index.html)（不依赖 API）。
+- **脑电串口桥**仍依赖本机设备，公网演示一般用模拟/录像态，不要把原始脑电送进外部 LLM。  
+- Soft Healthcare 口径照旧：调节，不诊疗。
+
+### 方案 B：Pages 前端 + 后端另挂
+
+1. Pages 继续发静态壳  
+2. Railway/Render 只跑 `dist/boot.js`  
+3. 前端 `trpc` 的 `url` 改成 `https://你的-api.xxx/api/trpc`（要处理 CORS）
+
+改动面比方案 A 大，不如直接全栈。
+
+### 方案 C：仅路演静态页
+
+不需要 Agent 时，用 [`docs/agent-lab/pitch/index.html`](./pitch/index.html) 即可（纯静态）。
+
+---
+
+## 你该选哪条？
+
+- **投资人/评委「点开链接就能用产品」** → 方案 A（全栈 Node 主机）  
+- **只要品牌页/PPT 能打开** → Pages 静态 or pitch HTML  
+- **既要 Pages 又要 LLM** → 技术上可以（方案 B），但运维多一倍，不建议起步就拆  
+
+若要我下一步直接加 **Render/Railway 一键配置**（`Dockerfile` 或 `render.yaml`），说一声用哪家平台即可。

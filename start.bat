@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
 
 REM Double-click: keep window open (no flash-close)
@@ -21,15 +21,18 @@ echo.
 
 REM ---------- [0/5] PATH ----------
 echo [0/5] Prepare PATH for Node / Python ...
+REM Official CPython 3.10 (pyserial) must precede Anaconda and the Windows Store stub.
+if exist "%LOCALAPPDATA%\Programs\Python\Python310\python.exe" set "PATH=%LOCALAPPDATA%\Programs\Python\Python310;%LOCALAPPDATA%\Programs\Python\Python310\Scripts;%PATH%"
+if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "PATH=%LOCALAPPDATA%\Programs\Python\Python312;%LOCALAPPDATA%\Programs\Python\Python312\Scripts;%PATH%"
+if exist "%LOCALAPPDATA%\Programs\Python\Python313\python.exe" set "PATH=%LOCALAPPDATA%\Programs\Python\Python313;%LOCALAPPDATA%\Programs\Python\Python313\Scripts;%PATH%"
+if exist "%LOCALAPPDATA%\Programs\Python\Python311\python.exe" set "PATH=%LOCALAPPDATA%\Programs\Python\Python311;%LOCALAPPDATA%\Programs\Python\Python311\Scripts;%PATH%"
+if exist "C:\Python310\python.exe" set "PATH=C:\Python310;C:\Python310\Scripts;%PATH%"
+if exist "C:\Python312\python.exe" set "PATH=C:\Python312;C:\Python312\Scripts;%PATH%"
+if exist "C:\Python311\python.exe" set "PATH=C:\Python311;C:\Python311\Scripts;%PATH%"
 if exist "D:\node.js\node.exe" set "PATH=D:\node.js;%PATH%"
 if exist "%ProgramFiles%\nodejs\node.exe" set "PATH=%ProgramFiles%\nodejs;%PATH%"
 if exist "%ProgramFiles(x86)%\nodejs\node.exe" set "PATH=%ProgramFiles(x86)%\nodejs;%PATH%"
 if exist "%LocalAppData%\Programs\nodejs\node.exe" set "PATH=%LocalAppData%\Programs\nodejs;%PATH%"
-if exist "%LocalAppData%\Microsoft\WindowsApps" set "PATH=%LocalAppData%\Microsoft\WindowsApps;%PATH%"
-if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "PATH=%LOCALAPPDATA%\Programs\Python\Python312;%LOCALAPPDATA%\Programs\Python\Python312\Scripts;%PATH%"
-if exist "%LOCALAPPDATA%\Programs\Python\Python311\python.exe" set "PATH=%LOCALAPPDATA%\Programs\Python\Python311;%LOCALAPPDATA%\Programs\Python\Python311\Scripts;%PATH%"
-if exist "C:\Python312\python.exe" set "PATH=C:\Python312;C:\Python312\Scripts;%PATH%"
-if exist "C:\Python311\python.exe" set "PATH=C:\Python311;C:\Python311\Scripts;%PATH%"
 
 REM ---------- [1/5] Node ----------
 echo [1/5] Ensure Node.js runtime ...
@@ -134,38 +137,34 @@ if not exist "config\media-apis.local.md" (
 echo       local config OK.
 echo.
 
-REM ---------- [4/5] optional BrainLink bridge ----------
-echo [4/5] Optional BrainLink Lite serial-bridge runtime ...
-set "BRIDGE=%~dp0..\collector\serial_bridge.py"
+REM ---------- [4/5] optional serial bridge ----------
+echo [4/5] Optional serial-bridge runtime (ThinkGear COM11 57600 / Grove GSR 9600) ...
+set "BRIDGE=%~dp0collector\serial_bridge.py"
+if not exist "%BRIDGE%" set "BRIDGE=%~dp0..\collector\serial_bridge.py"
+call :RESOLVE_PY
+if defined PY set "PYTHON=%PY%"
 if not exist "%BRIDGE%" (
   echo       serial_bridge.py not found.
   echo       App can still run with demo signal / Web Serial.
+) else if not defined PY (
+  echo       Official Python not found. Skipping pyserial.
+  echo       App can still run with demo signal / Web Serial.
 ) else (
-  set "PY="
-  where python >nul 2>&1
-  if not errorlevel 1 set "PY=python"
-  if not defined PY (
-    where py >nul 2>&1
-    if not errorlevel 1 set "PY=py"
-  )
-  if not defined PY (
-    echo       Python not found. Skipping pyserial.
-  ) else (
-    echo       checking pyserial ...
-    %PY% -c "import serial" >nul 2>&1
+  echo       python: %PY%
+  "%PY%" -c "import serial" >nul 2>&1
+  if errorlevel 1 (
+    echo       installing pyserial ...
+    "%PY%" -m pip install --user pyserial
     if errorlevel 1 (
-      echo       installing pyserial ...
-      %PY% -m pip install --user pyserial
-      if errorlevel 1 (
-        echo [WARN] pip install pyserial failed. Demo mode still works.
-      ) else (
-        echo       pyserial OK.
-      )
+      echo [WARN] pip install pyserial failed. Demo mode still works.
     ) else (
-      echo       pyserial already installed.
+      echo       pyserial OK.
     )
+  ) else (
+    echo       pyserial already installed.
   )
   echo       bridge script: %BRIDGE%
+  echo       Bridge starts with the app and does not open a COM port until you pair.
 )
 echo.
 
@@ -175,6 +174,13 @@ echo   [5/5] Start product  http://localhost:3000
 echo   Close this window to stop the server.
 echo ========================================
 echo.
+
+curl.exe -s -o nul -m 2 http://127.0.0.1:3000/ >nul 2>&1
+if not errorlevel 1 (
+  echo       Port 3000 is already serving. Opening the existing app.
+  start "" http://localhost:3000/
+  goto END
+)
 
 start "" cmd /c "timeout /t 4 /nobreak >nul & start http://localhost:3000/"
 
@@ -193,3 +199,37 @@ echo Press any key to close...
 pause >nul
 endlocal
 exit /b 0
+
+:RESOLVE_PY
+REM Prefer official CPython 3.10 with pyserial; skip Anaconda / Windows Store stub.
+set "PY="
+if defined PYTHON if exist "%PYTHON%" set "PY=%PYTHON%"
+if not defined PY if exist "%LOCALAPPDATA%\Programs\Python\Python310\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python310\python.exe"
+if not defined PY if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+if not defined PY if exist "%LOCALAPPDATA%\Programs\Python\Python313\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python313\python.exe"
+if not defined PY if exist "%LOCALAPPDATA%\Programs\Python\Python311\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python311\python.exe"
+if not defined PY if exist "C:\Python310\python.exe" set "PY=C:\Python310\python.exe"
+if not defined PY if exist "C:\Python312\python.exe" set "PY=C:\Python312\python.exe"
+if not defined PY if exist "C:\Python311\python.exe" set "PY=C:\Python311\python.exe"
+if not defined PY (
+  where py >nul 2>&1
+  if not errorlevel 1 (
+    for /f "delims=" %%i in ('py -3.10 -c "import sys; print(sys.executable)" 2^>nul') do set "PY=%%i"
+  )
+)
+if not defined PY (
+  for /f "delims=" %%i in ('where python 2^>nul') do (
+    echo %%i | find /I "WindowsApps" >nul
+    if errorlevel 1 (
+      echo %%i | find /I "anaconda" >nul
+      if errorlevel 1 (
+        echo %%i | find /I "miniconda" >nul
+        if errorlevel 1 (
+          set "PY=%%i"
+          goto :eof
+        )
+      )
+    )
+  )
+)
+goto :eof

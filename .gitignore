@@ -60,3 +60,7 @@ eval/user_data/
 Attunia_Brainlink-meditation/
 testingLab/
 scripts/_session_head.tsx
+
+# Python
+__pycache__/
+*.py[cod]

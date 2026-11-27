@@ -6,6 +6,7 @@
  * 而不是"Arousal 82"。
  */
 import type { UserState } from "@contracts/agents";
+import type { WindowSummary } from "./waveform-window";
 
 export interface StateAssessment {
   key: string;
@@ -82,3 +83,44 @@ export function assessState(s: UserState): StateAssessment {
     need: "一次短练习就足以把天平推向你想去的方向",
   };
 }
+
+/**
+ * 结合约 3 秒波形变化做判定。不修改 assessState，以免打乱评测集快照准确率。
+ * 信号差或未配对时不要假装已经看见了自信的状态。
+ */
+export function assessWindow(s: UserState, summary?: WindowSummary): StateAssessment {
+  if (summary?.source === "unpaired") {
+    return {
+      key: "unpaired",
+      name: "还没接上",
+      depiction: "这一刻没有直播脑电，我不能把记忆或默认值说成你刚才的状态",
+      need: "先在左侧配对设备，采集约 3 秒波形后再判定",
+    };
+  }
+  if (summary && !summary.confident) {
+    return {
+      key: "uncertain",
+      name: "信号还不稳",
+      depiction: summary.notable.join("，") || "近 3 秒的接触质量不足以判断状态",
+      need: "先戴稳设备，等信号稳住再给出训练计划",
+    };
+  }
+  const base = assessState(s);
+  if (!summary) return base;
+  const bits: string[] = [];
+  if (summary.trend.focus !== "stable") {
+    bits.push(`专注在往${summary.trend.focus === "rising" ? "上" : "下"}走`);
+  }
+  if (summary.trend.calm !== "stable") {
+    bits.push(`平静在往${summary.trend.calm === "rising" ? "上" : "下"}走`);
+  }
+  if (summary.trend.arousal !== "stable") {
+    bits.push(`唤醒在往${summary.trend.arousal === "rising" ? "上" : "下"}走`);
+  }
+  const extra = bits.length ? `近 3 秒波形里，${bits.join("，")}` : "近 3 秒波形起伏不大";
+  return {
+    ...base,
+    depiction: `${base.depiction}。${extra}`,
+  };
+}
+

@@ -94,6 +94,25 @@ const METRIC_HINTS = [
   },
 ] as const;
 
+/** 皮电通路的说明：禁止把派生量写成 BrainLink attention / meditation。 */
+const GSR_METRIC_HINTS = [
+  {
+    key: "arousal" as const,
+    label: "唤醒（皮电派生）",
+    hint: "由 Grove GSR 皮肤电导映射而来：电导升高通常对应交感唤醒、出汗增加。这不是脑电，也不是头环 attention。",
+  },
+  {
+    key: "focus" as const,
+    label: "占位值（非专注）",
+    hint: "皮电协议没有专注度通道。这里的数值只是占位，请不要把它理解成 BrainLink attention。请以原始 ADC / 电阻 / 电导为准。",
+  },
+  {
+    key: "calm" as const,
+    label: "平静（皮电派生）",
+    hint: "由皮电电导反向派生（电导高则平静偏低）。这不是头环 meditation。之后练习若对照这条线，请记住来源是 GSR。",
+  },
+] as const;
+
 /** 第一阶段同时画出唤醒 / 专注 / 冥想三条通道；真机把 raw EEG 织进各条，而不是盖成第四根。 */
 function WaveCanvas({
   bioRef,
@@ -402,14 +421,16 @@ export default function CalibrationPage() {
             </div>
             <h1 className="font-display mt-4 text-[1.85rem] font-extrabold">校准完成</h1>
             <p className="mt-2 text-[12px] leading-relaxed text-ink/55">
-              {liveHw
-                ? "基线来自刚才头环读到的真实 attention / meditation。"
-                : "已生成演示基线。接上头环后再校准，会改用真实读数。"}
+              {getLiveSnapshot().last?.modality === "gsr"
+                ? "基线来自刚才 Grove GSR 皮电（原始 ADC / 电阻 / 电导，以及由其派生的唤醒与平静）。不是头环 attention / meditation。"
+                : liveHw
+                  ? "基线来自刚才头环读到的真实 attention / meditation。"
+                  : "已生成演示基线。接上头环或皮电后再校准，会改用真实读数。"}
             </p>
           </div>
 
           <div className="nf-fade-slow relative mt-5 min-h-0 w-full flex-1 space-y-2 overflow-hidden" style={{ animationDelay: "0.25s" }}>
-            {METRIC_HINTS.map((item) => (
+            {(getLiveSnapshot().last?.modality === "gsr" ? GSR_METRIC_HINTS : METRIC_HINTS).map((item) => (
               <MetricHintCard
                 key={item.key}
                 label={item.label}
